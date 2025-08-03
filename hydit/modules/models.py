@@ -331,6 +331,9 @@ class HunYuanDiT(ModelMixin, ConfigMixin, PeftAdapterMixin):
         )
         if self.is_ipa:
             self.img_clip_hidden_dim = 1024
+            self.ip_adapter_patch_pooling = nn.AvgPool2d(kernel_size=2, stride=2)
+            
+            # 为了兼容旧代码，保留这些变量
             self.img_clip_seq_len = 8
             self.ip_adapter_clip_len_trans_block = nn.Linear(
                 self.img_clip_hidden_dim, self.img_clip_seq_len * 1024
@@ -388,6 +391,7 @@ class HunYuanDiT(ModelMixin, ConfigMixin, PeftAdapterMixin):
                     norm_type=self.norm,
                     skip=layer > depth // 2,
                     is_ipa=self.is_ipa,
+
                 )
                 for layer in range(depth)
             ]
@@ -483,33 +487,58 @@ class HunYuanDiT(ModelMixin, ConfigMixin, PeftAdapterMixin):
         """
         if self.is_ipa:
             assert img_clip_embedding is not None
-            img_clip_embedding = img_clip_embedding.view(x.shape[0], 1024)
-            img_clip_embedding = self.ip_adapter_clip_len_trans_block(
-                img_clip_embedding
-            )
-            img_clip_embedding = img_clip_embedding.reshape(
-                x.shape[0], -1, self.img_clip_seq_len
-            )
-            img_clip_embedding = img_clip_embedding.transpose(2, 1).contiguous()
-            img_clip_embedding = self.ip_adapter_img_norm_cond(img_clip_embedding)
+
+            if len(img_clip_embedding.shape) == 3 and img_clip_embedding.shape[1] == 256:
+                # 新IP-Adapter模式：处理256个patch tokens
+                batch_size, num_patches, feature_dim = img_clip_embedding.shape  # [B, 256, 1024]
+        
+                # 重塑为16x16的空间排列进行2x2 pooling
+                patch_size = int(num_patches ** 0.5)  # 16
+                img_features = img_clip_embedding.view(batch_size, patch_size, patch_size, feature_dim)  # [B, 16, 16, 1024]
+                img_features = img_features.permute(0, 3, 1, 2)  # [B, 1024, 16, 16]
+         
+                # 2x2 pooling: [B, 1024, 16, 16] -> [B, 1024, 8, 8]
+                img_features = self.ip_adapter_patch_pooling(img_features)
+
+                # 重塑回序列格式: [B, 1024, 8, 8] -> [B, 64, 1024]
+                pooled_h, pooled_w = img_features.shape[2], img_features.shape[3]
+                img_clip_embedding = img_features.permute(0, 2, 3, 1).view(batch_size, pooled_h * pooled_w, -1)
+                
+                # LayerNorm
+                img_clip_embedding = self.ip_adapter_img_norm_cond(img_clip_embedding)
+            else:
+                # 兼容旧的IP-Adapter模式：单个CLS token
+                print("Using legacy IP-Adapter mode with CLS token")
+                img_clip_embedding = img_clip_embedding.view(x.shape[0], 1024)
+                img_clip_embedding = self.ip_adapter_clip_len_trans_block(
+                    img_clip_embedding
+                )
+                img_clip_embedding = img_clip_embedding.reshape(
+                    x.shape[0], -1, self.img_clip_seq_len
+                )
+                img_clip_embedding = img_clip_embedding.transpose(2, 1).contiguous()
+                img_clip_embedding = self.ip_adapter_img_norm_cond(img_clip_embedding)
 
         text_states = encoder_hidden_states  # 2,77,1024
         text_states_t5 = encoder_hidden_states_t5  # 2,256,2048
         text_states_mask = text_embedding_mask.bool()  # 2,77
         text_states_t5_mask = text_embedding_mask_t5.bool()  # 2,256
+    
+        
         b_t5, l_t5, c_t5 = text_states_t5.shape
         text_states_t5 = self.mlp_t5(text_states_t5.view(-1, c_t5))
         text_states = torch.cat(
             [text_states, text_states_t5.view(b_t5, l_t5, -1)], dim=1
-        )  # 2,205，1024
+        )  # 2,333，1024
         clip_t5_mask = torch.cat([text_states_mask, text_states_t5_mask], dim=-1)
-
+       
         clip_t5_mask = clip_t5_mask
         text_states = torch.where(
             clip_t5_mask.unsqueeze(2),
             text_states,
             self.text_embedding_padding.to(text_states),
         )
+
 
         _, _, oh, ow = x.shape
         th, tw = oh // self.patch_size, ow // self.patch_size

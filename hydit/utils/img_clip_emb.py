@@ -389,12 +389,22 @@ class VisualTransformer(nn.Module):
         x = self.transformer(x)
         x = x.permute(1, 0, 2)  # LND -> NLD
 
-        x = self.ln_post(x[:, 0, :])
+        # x = self.ln_post(x[:, 0, :])
 
+
+        # 取除了CLS token之外的256个patch tokens
+        patch_tokens = x[:, 1:, :]  # shape: [B, 256, 1280]
+        
+        # 应用LayerNorm到patch tokens
+        patch_tokens = self.ln_post(patch_tokens)
+        
+        # 投影到1024维
         if self.proj is not None:
-            x = x @ self.proj
+            # x = x @ self.proj
+            patch_tokens = patch_tokens @ self.proj  # shape: [B, 256, 1024]
 
-        return x
+        # return x
+        return patch_tokens
 
 
 class CLIP(nn.Module):
@@ -733,7 +743,7 @@ class ImgClipEmbDetector:
         )
         config["precision"] = "amp"
         config["context_length"] = 77
-        config["resume"] = "ckpts/t2i/clip_img_encoder/clip_img_encoder.pt"
+        config["resume"] = "/blob/models/hunyuan_ckpts/t2i/clip_img_encoder/clip_img_encoder.pt"
 
         self.cfg = config
         self.model = self.build_model()

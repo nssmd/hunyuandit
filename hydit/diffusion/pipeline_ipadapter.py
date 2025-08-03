@@ -478,9 +478,23 @@ class StableDiffusionIPAPipeline(
         img_for_clip = image_preprocess(img)
         # print('img_for_clip', img_for_clip.shape)
         img_for_clip = img_for_clip.unsqueeze(0)
-        img_clip_embedding = self.img_encoder(img_for_clip.to(device)).to(
-            dtype=torch.float16
-        )
+        
+        # Handle ASVR tokenizer output (returns tuple) vs standard CLIP (returns tensor)
+        # For ASVR, ensure input dtype matches training (bfloat16)
+        img_input = img_for_clip.to(device)
+        if hasattr(self.img_encoder, 'config') and 'RQVAESIGLIPTransformerVisionTower' in str(type(self.img_encoder)):
+            # Convert to bfloat16 to match training
+            if img_input.dtype != torch.bfloat16:
+                img_input = img_input.to(torch.bfloat16)
+        
+        img_encoder_output = self.img_encoder(img_input)
+        if isinstance(img_encoder_output, tuple):
+            # ASVR tokenizer returns (image_features_visual, image_features_semantic, tokens_visual, tokens_semantic)
+            # We use the second output (image_features_semantic) as the main image embedding (like training)
+            img_clip_embedding = img_encoder_output[1].to(dtype=torch.float16)
+        else:
+            # Standard CLIP encoder returns single tensor
+            img_clip_embedding = img_encoder_output.to(dtype=torch.float16)
         # print('img_clip_embedding_1_type', img_clip_embedding.dtype)
         if do_classifier_free_guidance:
             negative_img_clip_embedding = torch.zeros_like(img_clip_embedding)

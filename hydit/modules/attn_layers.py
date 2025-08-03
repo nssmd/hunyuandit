@@ -2,7 +2,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from typing import Tuple, Union, Optional
-
 try:
     import flash_attn
 
@@ -14,8 +13,7 @@ try:
         from flash_attn.modules.mha import FlashSelfAttention, FlashCrossAttention
 except Exception as e:
     print(f"flash_attn import failed: {e}")
-
-
+    
 def reshape_for_broadcast(
     freqs_cis: Union[torch.Tensor, Tuple[torch.Tensor]],
     x: torch.Tensor,
@@ -423,7 +421,6 @@ class CrossAttention(nn.Module):
             x = attn @ v.transpose(-2, -3)  # v -> B, L2, H, C - B, H, L2, C    x-> B, H, L1, C
 
         elif torch.__version__[0] == '2':
-            # import pdb;pdb.set_trace()
             q = q.transpose(-2, -3)
             k = k.transpose(-2, -3)
             v = v.transpose(-2, -3)

@@ -1,0 +1,1004 @@
+
+# Enhanced NumPy compatibility patch for numpy._core issue (based on working test)
+try:
+    import numpy._core as numpy_core
+except ImportError:
+    # For older numpy versions, create a complete numpy._core mapping
+    import numpy
+    import types
+    import sys
+    
+    # Create numpy._core module
+    numpy._core = types.ModuleType('numpy._core')
+    
+    # Map all numpy.core attributes to numpy._core
+    for attr_name in dir(numpy.core):
+        if not attr_name.startswith('_'):
+            attr = getattr(numpy.core, attr_name)
+            setattr(numpy._core, attr_name, attr)
+    
+    # Specifically handle multiarray module - create it as a proper module
+    if hasattr(numpy.core, 'multiarray'):
+        numpy._core.multiarray = types.ModuleType('numpy._core.multiarray')
+        # Copy all attributes from numpy.core.multiarray to numpy._core.multiarray
+        for attr_name in dir(numpy.core.multiarray):
+            if not attr_name.startswith('_'):
+                attr = getattr(numpy.core.multiarray, attr_name)
+                setattr(numpy._core.multiarray, attr_name, attr)
+    
+    # Register the modules
+    sys.modules['numpy._core'] = numpy._core
+    if hasattr(numpy._core, 'multiarray'):
+        sys.modules['numpy._core.multiarray'] = numpy._core.multiarray
+    
+    print("✓ Applied enhanced numpy._core compatibility patch")
+
+import argparse
+import datetime
+import gc
+import glob
+import json
+import os
+import random
+import sys
+import time
+import warnings
+from pathlib import Path
+from functools import partial
+from glob import glob
+
+import deepspeed
+import numpy as np
+import torch
+import torch.distributed as dist
+from diffusers.models import AutoencoderKL
+from peft import LoraConfig, get_peft_model
+from torch.utils.data import DataLoader
+from transformers import BertModel, BertTokenizer, logging as tf_logging
+
+from IndexKits.index_kits import ResolutionGroup
+from IndexKits.index_kits.sampler import (
+    DistributedSamplerWithStartIndex,
+    BlockDistributedSampler,
+)
+from hydit.config import get_args
+from hydit.constants import VAE_EMA_PATH, TEXT_ENCODER, TOKENIZER, T5_ENCODER
+from hydit.data_loader.arrow_load_stream import TextImageArrowStream
+from hydit.diffusion import create_diffusion
+from hydit.ds_config import deepspeed_config_from_args
+from hydit.lr_scheduler import WarmupLR
+from hydit.modules.ema import EMA
+from hydit.modules.fp16_layers import Float16Module
+from hydit.modules.models import HUNYUAN_DIT_MODELS, HunYuanDiT
+from hydit.modules.text_encoder import MT5Embedder
+from hydit.modules.posemb_layers import init_image_posemb
+from hydit.utils.tools import (
+    create_exp_folder,
+    model_resume,
+    get_trainable_params,
+    get_trainable_params_ipa,
+)
+
+# 首先修复numpy兼容性问题
+try:
+    import numpy as np
+    # 检查numpy版本并尝试修复_core问题
+    try:
+        import numpy._core
+        print("✓ numpy._core available")
+    except ImportError:
+        # 如果numpy._core不存在，尝试创建别名
+        try:
+            import numpy.core as _core
+            import sys
+            sys.modules['numpy._core'] = _core
+            print("✓ Applied numpy._core compatibility fix")
+        except Exception as numpy_fix_error:
+            print(f"Warning: Could not apply numpy compatibility fix: {numpy_fix_error}")
+except Exception as e:
+    print(f"Warning: NumPy setup issue: {e}")
+
+# ASVR related imports (保留但不强制需要)
+try:
+    # 添加ASVR路径到系统路径
+    asvr_path = os.path.abspath("../../ASVR-main/ASVR-main")
+    if asvr_path not in sys.path:
+        sys.path.insert(0, asvr_path)
+    
+    from asvr.model.multimodal_encoder.rqsiglip_encoder import RQVAESIGLIPTransformerVisionTower
+    ASVR_AVAILABLE = True
+    print("✓ ASVR import successful (备用)")
+except ImportError as e:
+    print(f"❌ ASVR not available: {e}")
+    ASVR_AVAILABLE = False
+
+# 导入IP-Adapter的图像编码器
+from hydit.utils.img_clip_emb import ImgClipEmbDetector
+
+
+# 移除ASVRAdapter类，直接使用原有线性层 + pooling的方式
+
+
+def modify_model_for_asvr(model, rank, logger):
+    """Modify model's kv_proj_ip_adapter to handle ASVR dimensions with 2x2 pooling"""
+    
+    def replace_kv_proj_ip_adapter(module, name=""):
+        for child_name, child in module.named_children():
+            full_name = f"{name}.{child_name}" if name else child_name
+            
+            if child_name == 'attn2' and hasattr(child, 'kv_proj_ip_adapter'):
+                old_layer = child.kv_proj_ip_adapter
+                
+                # 获取原始参数
+                out_features = old_layer.out_features  # 2 * qdim
+                bias = old_layer.bias is not None
+                device = old_layer.weight.device
+                dtype = old_layer.weight.dtype
+                
+                # 创建新的线性层: 1024 -> out_features (直接替换，不用额外的ASVRAdapter类)
+                new_linear = torch.nn.Linear(
+                    in_features=1024, 
+                    out_features=out_features, 
+                    bias=bias, 
+                    device=device, 
+                    dtype=dtype
+                )
+                
+                # 重新初始化权重
+                torch.nn.init.xavier_uniform_(new_linear.weight)
+                if new_linear.bias is not None:
+                    torch.nn.init.zeros_(new_linear.bias)
+                
+                # 替换层
+                child.kv_proj_ip_adapter = new_linear
+                
+                # 给模块添加2x2 pooling层（作为模块属性）
+                child.asvr_pool = torch.nn.AvgPool2d(kernel_size=2, stride=2)
+                
+                if rank == 0:
+                    logger.info(f"✓ Replaced {full_name}.kv_proj_ip_adapter with Linear(1024->{out_features}) + 2x2 pooling")
+                    logger.info(f"    ASVR flow: (B, 729, 1024) -> Linear -> (B, 729, {out_features}) -> 2x2 pooling -> (B, 169, {out_features})")
+            
+            # 递归处理子模块
+            replace_kv_proj_ip_adapter(child, full_name)
+    
+    # 执行替换
+    if hasattr(model, 'module'):
+        # DeepSpeed wrapped model
+        replace_kv_proj_ip_adapter(model.module)
+    else:
+        replace_kv_proj_ip_adapter(model)
+
+
+def get_asvr_trainable_params(model, args, freeze_others=False):
+    """Get trainable parameters for ASVR training"""
+    
+    trainable_params = []
+    frozen_params = []
+    
+    def check_param(name, param):
+        # 训练 FlashCrossMHAModified (attn2) 中的以下参数：
+        # 1. kv_proj_ip_adapter - ASVR适配层 (现在是直接的线性层+2x2pooling)
+        # 2. inner_attn - 注意力机制 (Flash Attention或标准attention)
+        # 3. q_proj - query投影层 (cross attention核心参数)
+        # 4. kv_proj - key/value投影层 (cross attention核心参数)
+        # 5. k_norm_ip_adapter - IP-Adapter的key normalization
+        # 6. out_proj - 输出投影层
+        if ("attn2.kv_proj_ip_adapter" in name or 
+            "attn2.inner_attn" in name or
+            "attn2.q_proj" in name or
+            "attn2.kv_proj" in name or
+            "attn2.k_norm_ip_adapter" in name or
+            "attn2.out_proj" in name):
+            trainable_params.append(param)
+            param.requires_grad_(True)
+            return True
+        else:
+            if freeze_others:
+                param.requires_grad_(False)  
+                frozen_params.append(param)
+            return False
+    
+    # 遍历所有参数
+    if hasattr(model, 'module'):
+        # DeepSpeed wrapped model
+        model_to_check = model.module.module if hasattr(model.module, 'module') else model.module
+    else:
+        model_to_check = model
+        
+    print(f"Checking parameters in model structure...")
+    trainable_count = 0
+    total_count = 0
+    for name, param in model_to_check.named_parameters():
+        total_count += 1
+        is_trainable = check_param(name, param)
+        if is_trainable:
+            trainable_count += 1
+    
+    print(f"ASVR训练参数统计: {trainable_count}/{total_count} 参数可训练 (包含线性层+2x2pooling)")
+    print(f"Trainable parameters count: {len(trainable_params)}")
+    
+    # 验证trainable_params确实有requires_grad=True
+    actual_trainable = [p for p in trainable_params if p.requires_grad]
+    print(f"Parameters with requires_grad=True: {len(actual_trainable)}/{len(trainable_params)}")
+    
+    if len(actual_trainable) != len(trainable_params):
+        print("WARNING: Some parameters don't have requires_grad=True!")
+        for i, p in enumerate(trainable_params):
+            print(f"  Param {i}: requires_grad={p.requires_grad}")
+    
+    return trainable_params
+
+
+def deepspeed_initialize_asvr(args, logger, model, opt, deepspeed_config):
+    """Initialize deepspeed for ASVR training"""
+    logger.info(f"Initialize deepspeed...")
+    logger.info(f"    Using deepspeed optimizer")
+
+    def get_learning_rate_scheduler(warmup_min_lr, lr, warmup_num_steps, opt):
+        return WarmupLR(opt, warmup_min_lr, lr, warmup_num_steps)
+
+    logger.info(
+        f"    Building scheduler with warmup_min_lr={args.warmup_min_lr}, warmup_num_steps={args.warmup_num_steps}"
+    )
+    
+    # 在DeepSpeed初始化前先设置trainable参数
+    trainable_params = get_asvr_trainable_params(model, args, freeze_others=True)
+    logger.info(f"    Found {len(trainable_params)} trainable parameters")
+    
+    # 只用 main 里传入的 deepspeed_config，不重新生成
+    model, opt, _, scheduler = deepspeed.initialize(
+        model=model,
+        model_parameters=trainable_params,
+        config_params=deepspeed_config,
+        args=args,
+        lr_scheduler=(
+            partial(
+                get_learning_rate_scheduler,
+                args.warmup_min_lr,
+                args.lr,
+                args.warmup_num_steps,
+            )
+            if args.warmup_num_steps > 0
+            else None
+        ),
+    )
+    
+    # DeepSpeed初始化后，再次确保参数设置正确
+    logger.info("Post-DeepSpeed parameter validation:")
+    post_trainable_params = get_asvr_trainable_params(model, args, freeze_others=True)
+    logger.info(f"    Post-init trainable parameters: {len(post_trainable_params)}")
+    
+    # 验证参数的requires_grad设置
+    grad_enabled_count = 0
+    total_params = 0
+    
+    if hasattr(model, 'module'):
+        model_to_check = model.module.module if hasattr(model.module, 'module') else model.module
+    else:
+        model_to_check = model
+        
+    for name, param in model_to_check.named_parameters():
+        total_params += 1
+        if param.requires_grad:
+            grad_enabled_count += 1
+            
+    logger.info(f"    Final gradient status: {grad_enabled_count}/{total_params} parameters with requires_grad=True")
+    return model, opt, scheduler
+    return model, opt, scheduler
+
+
+def save_checkpoint(
+    args, rank, logger, model, ema, epoch, train_steps, checkpoint_dir, world_size=1, by="step"
+):
+    def save_lora_weight(checkpoint_dir, client_state, tag=f"{train_steps:07d}.pt"):
+        cur_ckpt_save_dir = f"{checkpoint_dir}/{tag}"
+        if rank == 0:
+            if args.use_fp16:
+                model.module.module.save_pretrained(cur_ckpt_save_dir)
+            else:
+                model.module.save_pretrained(cur_ckpt_save_dir)
+
+    def save_asvr_weight(
+        checkpoint_dir, client_state, tag=f"{train_steps:07d}.pt"
+    ):
+        cur_ckpt_save_dir = f"{checkpoint_dir}/{tag}"
+        save_state = {}
+        if rank == 0:
+            if args.use_fp16:
+                for param_tensor in model.module.module.state_dict():
+                    # 保存ASVR相关的所有训练参数 (包含线性层参数)
+                    if ("attn2.kv_proj_ip_adapter" in param_tensor or 
+                        "attn2.inner_attn" in param_tensor or
+                        "attn2.q_proj" in param_tensor or
+                        "attn2.kv_proj" in param_tensor or
+                        "attn2.k_norm_ip_adapter" in param_tensor or
+                        "attn2.out_proj" in param_tensor):
+                        save_state.update(
+                            {
+                                param_tensor: model.module.module.state_dict()[
+                                    param_tensor
+                                ]
+                            }
+                        )
+                if save_state:
+                        torch.save(save_state, cur_ckpt_save_dir)
+            else:
+                for param_tensor in model.module.state_dict():
+                    # 保存ASVR相关的所有训练参数 (包含线性层参数)
+                    if ("attn2.kv_proj_ip_adapter" in param_tensor or 
+                        "attn2.inner_attn" in param_tensor or
+                        "attn2.q_proj" in param_tensor or
+                        "attn2.kv_proj" in param_tensor or
+                        "attn2.k_norm_ip_adapter" in param_tensor or
+                        "attn2.out_proj" in param_tensor):
+                        save_state.update(
+                            {param_tensor: model.module.state_dict()[param_tensor]}
+                        )
+                if save_state:
+                        torch.save(save_state, cur_ckpt_save_dir)
+
+    def save_model_weight(client_state, tag):
+        checkpoint_path = f"{checkpoint_dir}/{tag}"
+        try:
+            if args.training_parts == "lora":
+                save_lora_weight(checkpoint_dir, client_state, tag=tag)
+            else:
+                # 对于ASVR训练，始终保存ASVR相关参数
+                save_asvr_weight(checkpoint_dir, client_state, tag=tag)
+            logger.info(f"Saved checkpoint to {checkpoint_path}")
+        except Exception as e:
+            logger.error(f"Saved failed to {checkpoint_path}. {type(e)}: {e}")
+            return False, ""
+        return True, checkpoint_path
+
+    client_state = {"steps": train_steps, "epoch": epoch, "args": args}
+    if ema is not None:
+        client_state["ema"] = ema.state_dict()
+
+    # Save model weights by epoch or step
+    dst_paths = []
+    if by == "epoch":
+        tag = f"e{epoch:04d}.pt"
+        dst_paths.append(save_model_weight(client_state, tag))
+    elif by == "step":
+        if train_steps % args.ckpt_every == 0:
+            tag = f"{train_steps:07d}.pt"
+            dst_paths.append(save_model_weight(client_state, tag))
+        if (
+            train_steps % args.ckpt_latest_every == 0
+            or train_steps == args.max_training_steps
+        ):
+            tag = "latest.pt"
+            dst_paths.append(save_model_weight(client_state, tag))
+    elif by == "final":
+        tag = "final.pt"
+        dst_paths.append(save_model_weight(client_state, tag))
+    else:
+        raise ValueError(f"Unknown save checkpoint method: {by}")
+
+    saved = any([state for state, _ in dst_paths])
+    if not saved:
+        return False
+
+    # Maybe clear optimizer states
+    if not args.save_optimizer_state:
+        if world_size > 1:
+            dist.barrier()
+        if rank == 0 and len(dst_paths) > 0:
+            # Delete optimizer states to avoid occupying too much disk space.
+            for dst_path in dst_paths:
+                for opt_state_path in glob(f"{dst_path}/zero_*_optim_states.pt"):
+                    os.remove(opt_state_path)
+
+    return True
+
+
+def prepare_model_inputs(
+    args, batch, device, vae, text_encoder, img_encoder, text_encoder_t5, freqs_cis_img
+):
+    (
+        image,
+        text_embedding,
+        text_embedding_mask,
+        text_embedding_t5,
+        text_embedding_mask_t5,
+        img_for_clip_tensor,
+        kwargs,
+    ) = batch
+
+    # clip & mT5 text embedding
+    text_embedding = text_embedding.to(device)
+    text_embedding_mask = text_embedding_mask.to(device)
+    encoder_hidden_states = text_encoder(
+        text_embedding.to(device),
+        attention_mask=text_embedding_mask.to(device),
+    )[0]
+    text_embedding_t5 = text_embedding_t5.to(device).squeeze(1)
+    text_embedding_mask_t5 = text_embedding_mask_t5.to(device).squeeze(1)
+    with torch.no_grad():
+        output_t5 = text_encoder_t5(
+            input_ids=text_embedding_t5,
+            attention_mask=(
+                text_embedding_mask_t5 if T5_ENCODER["attention_mask"] else None
+            ),
+            output_hidden_states=True,
+        )
+        encoder_hidden_states_t5 = output_t5["hidden_states"][
+            T5_ENCODER["layer_index"]
+        ].detach()
+
+    # additional condition
+    if args.size_cond:
+        image_meta_size = kwargs["image_meta_size"].to(device)
+    else:
+        image_meta_size = None
+    if args.use_style_cond:
+        style = kwargs["style"].to(device)
+    else:
+        style = None
+
+    if args.extra_fp16:
+        image = image.half()
+        image_meta_size = (
+            image_meta_size.half() if image_meta_size is not None else None
+        )
+        style = style.half() if style is not None else None
+
+    # Map input images to latent space + normalize latents:
+    image = image.to(device)
+    vae_scaling_factor = vae.config.scaling_factor
+    latents = vae.encode(image).latent_dist.sample().mul_(vae_scaling_factor)
+
+    # positional embedding
+    _, _, height, width = image.shape
+    reso = f"{height}x{width}"
+    cos_cis_img, sin_cis_img = freqs_cis_img[reso]
+
+    # IP-Adapter图像编码 (1024维输出)
+    with torch.no_grad():
+        img_clip_embedding = img_encoder(img_for_clip_tensor.to(device))
+        
+        # 验证输出维度 - IP-Adapter输出1024维特征
+        expected_features = 1024
+        if img_clip_embedding.shape[-1] != expected_features:
+            raise ValueError(f"IP-Adapter output features {img_clip_embedding.shape[-1]} != expected {expected_features}")
+        
+        print(f"✓ IP-Adapter inference successful: {img_clip_embedding.shape}, dtype: {img_clip_embedding.dtype}")
+
+    # Model conditions
+    model_kwargs = dict(
+        encoder_hidden_states=encoder_hidden_states,
+        text_embedding_mask=text_embedding_mask,
+        img_clip_embedding=img_clip_embedding,
+        encoder_hidden_states_t5=encoder_hidden_states_t5,
+        text_embedding_mask_t5=text_embedding_mask_t5,
+        image_meta_size=image_meta_size,
+        style=style,
+        cos_cis_img=cos_cis_img,
+        sin_cis_img=sin_cis_img,
+        t_scale=1,
+        i_scale=1,
+    )
+
+    return latents, model_kwargs
+
+
+def main(args):
+
+    args.use_ema = False  # EMA usage is discouraged during ControlNet training.
+    assert torch.cuda.is_available(), "Training currently requires at least one GPU."
+
+    import os
+    import torch.distributed as dist
+    import deepspeed
+    # 打印所有环境变量，帮助排查分布式环境
+    print("[ENV]", dict(os.environ))
+    # 让 deepspeed 注入的环境变量生效
+    local_rank = int(os.environ.get("LOCAL_RANK", 0))
+    world_size = int(os.environ.get("WORLD_SIZE", 1))
+    rank = int(os.environ.get("RANK", 0))
+    print(f"[DEBUG] local_rank={local_rank}, world_size={world_size}, rank={rank}")
+    dist.init_process_group("nccl", rank=rank, world_size=world_size)
+    batch_size = args.batch_size
+    grad_accu_steps = args.grad_accu_steps
+    # 兼容 deepspeed 多卡和单卡，自动读取 WORLD_SIZE
+    if "WORLD_SIZE" in os.environ:
+        global_batch_size = int(os.environ["WORLD_SIZE"]) * batch_size * grad_accu_steps
+    else:
+        global_batch_size = batch_size * grad_accu_steps
+    device = local_rank if torch.cuda.device_count() > 1 else 0
+    seed = args.global_seed * world_size + rank
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+    torch.cuda.set_device(device)
+    print(f"Starting rank={rank}, local_rank={local_rank}, seed={seed}, world_size={world_size}.")
+    
+    # 推迟deepspeed_config生成到分布式初始化之后，确保world_size正确
+    # 这里先传递None，在模型创建后再生成配置
+    deepspeed_config = None
+
+    # Setup an experiment folder
+    experiment_dir, checkpoint_dir, logger = create_exp_folder(args, rank)
+
+    # Log all the arguments
+    logger.info(sys.argv)
+    logger.info(str(args))
+    # 只允许 rank==0 写 args.json，避免多进程写根目录或同一文件导致 PermissionError
+    if rank == 0:
+        args_dict = vars(args)
+        args_dict["world_size"] = world_size
+        with open(f"{experiment_dir}/args.json", "w") as f:
+            json.dump(args_dict, f, indent=4)
+
+    # Disable the message "Some weights of the model checkpoint at ... were not used when initializing BertModel."
+    # If needed, just comment the following line.
+    tf_logging.set_verbosity_error()
+
+    # ===========================================================================
+    # Building HYDIT
+    # ===========================================================================
+
+    logger.info("Building HYDIT Model.")
+
+    # ---------------------------------------------------------------------------
+    #   Training sample base size, such as 256/512/1024. Notice that this size is
+    #   just a base size, not necessary the actual size of training samples. Actual
+    #   size of the training samples are correlated with `resolutions` when enabling
+    #   multi-resolution training.
+    # ---------------------------------------------------------------------------
+    image_size = args.image_size
+    if len(image_size) == 1:
+        image_size = [image_size[0], image_size[0]]
+    if len(image_size) != 2:
+        raise ValueError(f"Invalid image size: {args.image_size}")
+    assert image_size[0] % 8 == 0 and image_size[1] % 8 == 0, (
+        "Image size must be divisible by 8 (for the VAE encoder). " f"got {image_size}"
+    )
+    latent_size = [image_size[0] // 8, image_size[1] // 8]
+
+    # initialize model by deepspeed
+    assert (
+        args.deepspeed
+    ), f"Must enable deepspeed in this script: train_deepspeed_asvr.py"
+    
+    # 在创建模型前生成deepspeed配置，此时distributed已完全初始化
+    print(f"[DEBUG] Generating DeepSpeed config after distributed init: world_size={world_size}")
+    
+    # 确保环境变量设置正确，避免DeepSpeed内部检测错误
+    if world_size > 1:
+        os.environ["WORLD_SIZE"] = str(world_size)
+        os.environ["RANK"] = str(rank)
+        os.environ["LOCAL_RANK"] = str(local_rank)
+        print(f"[DEBUG] Force set env vars: WORLD_SIZE={world_size}, RANK={rank}, LOCAL_RANK={local_rank}")
+    
+    # 强制初始化DeepSpeed的分布式状态，确保内部world_size检测正确
+    import deepspeed.comm as dist_deepspeed
+    if not dist_deepspeed.is_initialized():
+        dist_deepspeed.init_distributed(dist_backend='nccl')
+        print(f"[DEBUG] Initialized DeepSpeed distributed: world_size={dist_deepspeed.get_world_size()}")
+    
+    deepspeed_config = deepspeed_config_from_args(args, global_batch_size)
+    
+    with deepspeed.zero.Init(
+        data_parallel_group=torch.distributed.group.WORLD,
+        remote_device=None if args.remote_device == "none" else args.remote_device,
+        config_dict_or_path=deepspeed_config,
+        mpu=None,
+        enabled=args.zero_stage == 3,
+    ):
+        model = HUNYUAN_DIT_MODELS[args.model](
+            args,
+            input_size=latent_size,
+            log_fn=logger.info,
+        )
+    
+    # Modify model for ASVR before other initializations
+    modify_model_for_asvr(model, rank, logger)
+    
+    # Multi-resolution / Single-resolution training.
+    if args.multireso:
+        resolutions = ResolutionGroup(
+            image_size[0],
+            align=16,
+            step=args.reso_step,
+            target_ratios=args.target_ratios,
+        ).data
+    else:
+        resolutions = ResolutionGroup(
+            image_size[0], align=16, target_ratios=["1:1"]
+        ).data
+
+    freqs_cis_img = init_image_posemb(
+        args.rope_img,
+        resolutions=resolutions,
+        patch_size=model.patch_size,
+        hidden_size=model.hidden_size,
+        num_heads=model.num_heads,
+        log_fn=logger.info,
+        rope_real=args.rope_real,
+    )
+
+    # Create EMA model and convert to fp16 if needed.
+    ema = None
+    if args.use_ema:
+        ema = EMA(args, model, device, logger)
+
+    # Setup gradient checkpointing
+    if args.gradient_checkpointing:
+        model.enable_gradient_checkpointing()
+        # Enable input requires grad for gradient checkpointing
+        if hasattr(model, 'enable_input_requires_grad'):
+            model.enable_input_requires_grad()
+        elif hasattr(model, 'module') and hasattr(model.module, 'enable_input_requires_grad'):
+            model.module.enable_input_requires_grad()
+
+    # Setup FP16 main model:
+    if args.use_fp16:
+        model = Float16Module(model, args)
+    logger.info(
+        f"    Using main model with data type {'fp16' if args.use_fp16 else 'fp32'}"
+    )
+
+    diffusion = create_diffusion(
+        noise_schedule=args.noise_schedule,
+        predict_type=args.predict_type,
+        learn_sigma=args.learn_sigma,
+        mse_loss_weight_type=args.mse_loss_weight_type,
+        beta_start=args.beta_start,
+        beta_end=args.beta_end,
+        noise_offset=args.noise_offset,
+    )
+
+    # Setup VAE
+    logger.info(f"    Loading vae from {VAE_EMA_PATH}")
+    vae = AutoencoderKL.from_pretrained(VAE_EMA_PATH)
+    # Setup BERT text encoder
+    logger.info(f"    Loading Bert text encoder from {TEXT_ENCODER}")
+    text_encoder = BertModel.from_pretrained(TEXT_ENCODER, False, revision=None)
+    # Setup BERT tokenizer:
+    logger.info(f"    Loading Bert tokenizer from {TOKENIZER}")
+    tokenizer = BertTokenizer.from_pretrained(TOKENIZER)
+    # Setup T5 text encoder
+    mt5_path = T5_ENCODER["MT5"]
+    embedder_t5 = MT5Embedder(
+        mt5_path, torch_dtype=T5_ENCODER["torch_dtype"], max_length=args.text_len_t5
+    )
+    tokenizer_t5 = embedder_t5.tokenizer
+    text_encoder_t5 = embedder_t5.model
+
+    if args.extra_fp16:
+        logger.info(f"    Using fp16 for extra modules: vae, text_encoder")
+        vae = vae.half().to(device)
+        text_encoder = text_encoder.half().to(device)
+        text_encoder_t5 = text_encoder_t5.half().to(device)
+    else:
+        vae = vae.to(device)
+        text_encoder = text_encoder.to(device)
+        text_encoder_t5 = text_encoder_t5.to(device)
+
+    logger.info(
+        f"    Optimizer parameters: lr={args.lr}, weight_decay={args.weight_decay}"
+    )
+    logger.info("    Using deepspeed optimizer")
+    opt = None
+
+    # Setup IP-Adapter图像编码器 (替换原来的ASVR tokenizer)
+    logger.info(f"    Loading IP-Adapter image encoder...")
+    img_encoder = ImgClipEmbDetector()
+    logger.info(f"    ✓ IP-Adapter image encoder loaded (1024维输出)")
+
+    # ===========================================================================
+    # Building Dataset
+    # ===========================================================================
+
+    logger.info(f"Building Streaming Dataset.")
+    logger.info(f"    Loading index file {args.index_file} (v2)")
+
+    dataset = TextImageArrowStream(
+        args=args,
+        resolution=image_size[0],
+        random_flip=args.random_flip,
+        log_fn=logger.info,
+        index_file=args.index_file,
+        multireso=args.multireso,
+        batch_size=batch_size,
+        world_size=world_size,
+        random_shrink_size_cond=args.random_shrink_size_cond,
+        merge_src_cond=args.merge_src_cond,
+        uncond_p=args.uncond_p,
+        text_ctx_len=args.text_len,
+        tokenizer=tokenizer,
+        uncond_p_t5=args.uncond_p_t5,
+        text_ctx_len_t5=args.text_len_t5,
+        tokenizer_t5=tokenizer_t5,
+    )
+    if args.multireso:
+        sampler = BlockDistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            seed=args.global_seed,
+            shuffle=False,
+            drop_last=True,
+            batch_size=batch_size,
+        )
+    else:
+        sampler = DistributedSamplerWithStartIndex(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            seed=args.global_seed,
+            shuffle=False,
+            drop_last=True,
+        )
+    loader = DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        sampler=sampler,
+        num_workers=args.num_workers,
+        pin_memory=True,
+        drop_last=True,
+    )
+    logger.info(f"    Dataset contains {len(dataset):,} images.")
+    logger.info(f"    Index file: {args.index_file}.")
+    if args.multireso:
+        logger.info(
+            f"    Using MultiResolutionBucketIndexV2 with step {dataset.index_manager.step} "
+            f"and base size {dataset.index_manager.base_size}"
+        )
+        logger.info(f"\n  {dataset.index_manager.resolutions}")
+
+    # ===========================================================================
+    # Loading parameter
+    # ===========================================================================
+
+    logger.info(f"Loading parameter")
+    start_epoch = 0
+    start_epoch_step = 0
+    train_steps = 0
+    # Resume checkpoint if needed
+    if args.resume:
+        model, ema, start_epoch, start_epoch_step, train_steps = model_resume(
+            args, model, ema, logger, len(loader)
+        )
+
+    if args.training_parts == "lora":
+        loraconfig = LoraConfig(
+            r=args.rank, lora_alpha=args.rank, target_modules=args.target_modules
+        )
+        if args.use_fp16:
+            model.module = get_peft_model(model.module, loraconfig)
+        else:
+            model = get_peft_model(model, loraconfig)
+
+    logger.info(f"    Training parts: ASVR (attn2: 线性层->2x2pooling + inner_attn + q_proj + kv_proj + out_proj + k_norm_ip_adapter)")
+
+    model, opt, scheduler = deepspeed_initialize_asvr(
+        args, logger, model, opt, deepspeed_config
+    )
+
+    # ===========================================================================
+    # Training
+    # ===========================================================================
+
+    model.train()
+    if args.use_ema:
+        ema.eval()
+
+    print(f"    Worker {rank} ready.")
+    dist.barrier()
+
+    iters_per_epoch = len(loader)
+    logger.info(
+        " ****************************** Running ASVR training ******************************"
+    )
+    logger.info(f"      Number GPUs:               {world_size}")
+    logger.info(f"      Number training samples:   {len(dataset):,}")
+    logger.info(
+        f"      Number parameters:         {sum(p.numel() for p in model.parameters()):,}"
+    )
+    logger.info(
+        f"      Number trainable params:   {sum(p.numel() for p in get_asvr_trainable_params(model, args, freeze_others=True)):,}"
+    )
+    logger.info(
+        "    ------------------------------------------------------------------------------"
+    )
+    logger.info(f"      Iters per epoch:           {iters_per_epoch:,}")
+    logger.info(f"      Batch size per device:     {batch_size}")
+    logger.info(
+        f"      Batch size all device:     {batch_size * world_size * grad_accu_steps:,} (world_size * batch_size * grad_accu_steps)"
+    )
+    logger.info(f"      Gradient Accu steps:       {args.grad_accu_steps}")
+    logger.info(
+        f"      Total optimization steps:  {args.epochs * iters_per_epoch // grad_accu_steps:,}"
+    )
+
+    logger.info(f"      Training epochs:           {start_epoch}/{args.epochs}")
+    logger.info(
+        f"      Training epoch steps:      {start_epoch_step:,}/{iters_per_epoch:,}"
+    )
+    logger.info(
+        f"      Training total steps:      {train_steps:,}/{min(args.max_training_steps, args.epochs * iters_per_epoch):,}"
+    )
+    logger.info(
+        "    ------------------------------------------------------------------------------"
+    )
+    logger.info(f"      Noise schedule:            {args.noise_schedule}")
+    logger.info(
+        f"      Beta limits:               ({args.beta_start}, {args.beta_end})"
+    )
+    logger.info(f"      Learn sigma:               {args.learn_sigma}")
+    logger.info(f"      Prediction type:           {args.predict_type}")
+    logger.info(f"      Noise offset:              {args.noise_offset}")
+
+    logger.info(
+        "    ------------------------------------------------------------------------------"
+    )
+    logger.info(f"      Using EMA model:           {args.use_ema} ({args.ema_dtype})")
+    if args.use_ema:
+        logger.info(
+            f"      Using EMA decay:           {ema.max_value if args.use_ema else None}"
+        )
+        logger.info(
+            f"      Using EMA warmup power:    {ema.power if args.use_ema else None}"
+        )
+    logger.info(f"      Using main model fp16:     {args.use_fp16}")
+    logger.info(f"      Using extra modules fp16:  {args.extra_fp16}")
+    logger.info(
+        "    ------------------------------------------------------------------------------"
+    )
+    logger.info(f"      Experiment directory:      {experiment_dir}")
+    logger.info(
+        "    *******************************************************************************"
+    )
+
+    if args.gc_interval > 0:
+        gc.disable()
+        gc.collect()
+
+    # Variables for monitoring/logging purposes:
+    log_steps = 0
+    running_loss = 0
+    start_time = time.time()
+
+    # Training loop
+    epoch = start_epoch
+    while epoch < args.epochs:
+        # Random shuffle dataset
+        shuffle_seed = args.global_seed + epoch
+        logger.info(f"    Start random shuffle with seed={shuffle_seed}")
+        # Makesure all processors use the same seed to shuffle dataset.
+        dataset.shuffle(seed=shuffle_seed, fast=True)
+        logger.info(f"    End of random shuffle")
+
+        # Move sampler to start_index
+        if not args.multireso:
+            start_index = start_epoch_step * world_size * batch_size
+            if start_index != sampler.start_index:
+                sampler.start_index = start_index
+                # Reset start_epoch_step to zero, to ensure next epoch will start from the beginning.
+                start_epoch_step = 0
+                logger.info(f"      Iters left this epoch: {len(loader):,}")
+
+        logger.info(f"    Beginning epoch {epoch}...")
+        for batch in loader:
+            latents, model_kwargs = prepare_model_inputs(
+                args,
+                batch,
+                device,
+                vae,
+                text_encoder,
+                img_encoder,
+                text_encoder_t5,
+                freqs_cis_img,
+            )
+
+            loss_dict = diffusion.training_losses(
+                model=model, x_start=latents, model_kwargs=model_kwargs
+            )
+            loss = loss_dict["loss"].mean()
+            model.backward(loss)
+            last_batch_iteration = (train_steps + 1) // (
+                global_batch_size // (batch_size * world_size)
+            )
+            model.step(lr_kwargs={"last_batch_iteration": last_batch_iteration})
+
+            if args.use_ema:
+                if args.use_fp16:
+                    ema.update(model.module.module, step=train_steps)
+                else:
+                    ema.update(model.module, step=train_steps)
+
+            # ===========================================================================
+            # Log loss values:
+            # ===========================================================================
+            running_loss += loss.item()
+            log_steps += 1
+            train_steps += 1
+            if train_steps % args.log_every == 0:
+                # Measure training speed:
+                torch.cuda.synchronize()
+                end_time = time.time()
+                steps_per_sec = log_steps / (end_time - start_time)
+                # Reduce loss history over all processes:
+                avg_loss = torch.tensor(running_loss / log_steps, device=device)
+                dist.all_reduce(avg_loss, op=dist.ReduceOp.SUM)
+                avg_loss = avg_loss.item() / world_size
+                # get lr from deepspeed fused optimizer
+                logger.info(
+                    f"(step={train_steps:07d}) "
+                    + (
+                        f"(update_step={train_steps // args.grad_accu_steps:07d}) "
+                        if args.grad_accu_steps > 1
+                        else ""
+                    )
+                    + f"Train Loss: {avg_loss:.4f}, "
+                    f"Lr: {opt.param_groups[0]['lr']:.6g}, "
+                    f"Steps/Sec: {steps_per_sec:.2f}, "
+                    f"Samples/Sec: {int(steps_per_sec * batch_size * world_size):d}"
+                )
+                # Reset monitoring variables:
+                running_loss = 0
+                log_steps = 0
+                start_time = time.time()
+
+            # collect gc:
+            if args.gc_interval > 0 and (train_steps % args.gc_interval == 0):
+                gc.collect()
+
+            if (
+                train_steps % args.ckpt_every == 0
+                or train_steps % args.ckpt_latest_every == 0
+            ) and train_steps > 0:
+                save_checkpoint(
+                    args,
+                    rank,
+                    logger,
+                    model,
+                    ema,
+                    epoch,
+                    train_steps,
+                    checkpoint_dir,
+                    world_size,
+                    by="step",
+                )
+
+            if train_steps >= args.max_training_steps:
+                logger.info(f"Breaking step loop at train_steps={train_steps}.")
+                break
+
+        if train_steps >= args.max_training_steps:
+            logger.info(f"Breaking epoch loop at epoch={epoch}.")
+            break
+
+        # Finish an epoch
+        if args.ckpt_every_n_epoch > 0 and epoch % args.ckpt_every_n_epoch == 0:
+            save_checkpoint(
+                args,
+                rank,
+                logger,
+                model,
+                ema,
+                epoch,
+                train_steps,
+                checkpoint_dir,
+                world_size,
+                by="epoch",
+            )
+
+        epoch += 1
+
+    save_checkpoint(
+        args, rank, logger, model, ema, epoch, train_steps, checkpoint_dir, world_size, by="final"
+    )
+
+    dist.destroy_process_group()
+
+
+if __name__ == "__main__":
+    # Start
+    main(get_args())

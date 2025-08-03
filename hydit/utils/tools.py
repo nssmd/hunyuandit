@@ -207,15 +207,19 @@ def model_resume(args, model, ema, logger, len_loader):
         )
 
     if args.resume_ipa:
-        if Path(args.resume_ipa_root).exists():
-            logger.info(f"    Resume from ipa checkpoint {args.resume_ipa_root}")
-            ipa_state_dict = torch.load(
-                args.resume_ipa_root, map_location=lambda storage, loc: storage
-            )
-            model.load_state_dict(ipa_state_dict, strict=False)
+        resume_ipa_root = getattr(args, "resume_ipa_root", None)
+        if resume_ipa_root and isinstance(resume_ipa_root, (str, bytes, os.PathLike)):
+            if Path(resume_ipa_root).exists():
+                logger.info(f"    Resume from ipa checkpoint {resume_ipa_root}")
+                ipa_state_dict = torch.load(
+                    resume_ipa_root, map_location=lambda storage, loc: storage
+                )
+                model.load_state_dict(ipa_state_dict, strict=False)
+            else:
+                raise FileNotFoundError(
+                    f"    Cannot find ipa-checkpoint from {resume_ipa_root}"
+                )
         else:
-            raise FileNotFoundError(
-                f"    Cannot find ipa-checkpoint from {args.resume_ipa_root}"
-            )
+            logger.info("    No valid resume_ipa_root provided, skipping IPA checkpoint loading.")
 
     return model, ema, start_epoch, start_epoch_step, train_steps

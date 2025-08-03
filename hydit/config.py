@@ -79,6 +79,10 @@ def get_args(default_args=None):
     parser.add_argument("--dit-weight", type=str, default=None, help="Path to the HunYuan-DiT model. If None, search the model in the args.model_root.")
     parser.add_argument("--controlnet-weight", type=str, default=None, help="Path to the HunYuan-DiT controlnet model. If None, search the model in the args.model_root.")
 
+    # ASVR settings
+    parser.add_argument("--asvr-ckpt", type=str, default=None, help="Path to the ASVR checkpoint file.")
+    parser.add_argument("--t-scale", type=float, default=1.0, help="Text scale for ASVR.")
+
     # Model setting
     parser.add_argument("--load-key", type=str, choices=["ema", "module", "distill", "merge"], default="ema", help="Load model key for HunYuanDiT checkpoint.")
     parser.add_argument("--use-style-cond", action="store_true", help="Use style condition in hydit. Only for hydit version <= 1.1")
@@ -160,6 +164,7 @@ def get_args(default_args=None):
     # Acceleration
     parser.add_argument("--use-flash-attn", action="store_true", help="During training, flash attention is used to accelerate training.")
     parser.add_argument("--no-flash-attn", dest="use_flash_attn", action="store_false", help="During training, flash attention is not used to accelerate training.")
+    parser.set_defaults(use_flash_attn=False)  # 默认不使用flash attention
     parser.add_argument("--use-zero-stage", type=int, default=1, help="Use AngelPTM zero stage. Support 2 and 3")
     parser.add_argument("--grad-accu-steps", type=int, default=1, help="Gradient accumulation steps.")
     parser.add_argument("--gradient-checkpointing", action="store_true", help="Use gradient checkpointing.")

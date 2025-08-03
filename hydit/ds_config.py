@@ -3,12 +3,24 @@ import os
 
 
 def deepspeed_config_from_args(args, global_batch_size):
-    if args.use_zero_stage == 2:
+    # 从环境变量获取实际的world_size，与DeepSpeed保持一致
+    actual_world_size = int(os.environ.get("WORLD_SIZE", 1))
+    
+    # 确保批次计算正确：train_batch_size = micro_batch_per_gpu * gradient_accumulation_steps * world_size
+    train_micro_batch_size_per_gpu = args.batch_size
+    gradient_accumulation_steps = args.grad_accu_steps
+    train_batch_size = train_micro_batch_size_per_gpu * gradient_accumulation_steps * actual_world_size
+    
+    print(f"[DEBUG] DeepSpeed config: actual_world_size={actual_world_size}, "
+          f"train_micro_batch_size_per_gpu={train_micro_batch_size_per_gpu}, "
+          f"gradient_accumulation_steps={gradient_accumulation_steps}, "
+          f"train_batch_size={train_batch_size}, global_batch_size={global_batch_size}")
+    if args.zero_stage == 2:
         deepspeed_config = {
             "zero_allow_untested_optimizer": True,
-            "train_batch_size": global_batch_size,
-            "train_micro_batch_size_per_gpu": args.batch_size,
-            "gradient_accumulation_steps": args.grad_accu_steps,
+            "train_batch_size": train_batch_size,
+            "train_micro_batch_size_per_gpu": train_micro_batch_size_per_gpu,
+            "gradient_accumulation_steps": gradient_accumulation_steps,
             "steps_per_print": args.log_every,
             "optimizer": {
                 "type": "AdamW",
@@ -31,7 +43,7 @@ def deepspeed_config_from_args(args, global_batch_size):
                 "loss_scale": 0,
                 "loss_scale_window": 500,
                 "hysteresis": 2,
-                "min_loss_scale": 1e-3,
+                "min_loss_scale": 1,
                 "initial_scale_power": 15,
             },
             "bf16": {"enabled": False},
@@ -47,11 +59,11 @@ def deepspeed_config_from_args(args, global_batch_size):
                 "pin_memory": True,
             }
 
-    elif args.use_zero_stage == 3:
+    elif args.zero_stage == 3:
         deepspeed_config = {
-            "train_batch_size": args.global_batch_size,
-            # "train_micro_batch_size_per_gpu": args.batch_size,
-            "gradient_accumulation_steps": args.grad_accu_steps,
+            "train_batch_size": train_batch_size,
+            "train_micro_batch_size_per_gpu": train_micro_batch_size_per_gpu,
+            "gradient_accumulation_steps": gradient_accumulation_steps,
             "steps_per_print": args.log_every,
             "optimizer": {
                 "type": "AdamW",
